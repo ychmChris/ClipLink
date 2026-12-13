@@ -1,0 +1,12 @@
+/outputs/
+*.exe
+*.pfx
+*.pem
+*.key
+*.bin
+*.old
+*.json
+.env*
+test-identity/
+.DS_Store
+__pycache__/
