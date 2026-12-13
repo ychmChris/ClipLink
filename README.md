@@ -2,9 +2,9 @@
 
 在 Windows 上复制，在 MacBook 上粘贴。反过来也一样。
 
-![ClipLink 像素夜景](work/package/Mac/hero.png)
+[![ClipLink 局域网双向剪贴板同步演示，点击观看完整视频](docs/preview.gif)](docs/ClipLink.mp4)
 
-[观看 25 秒项目演示](docs/ClipLink.mp4) · [配对与排障说明](work/package/使用说明.txt)
+[观看完整演示（25.5 秒 · 1080p）](docs/ClipLink.mp4) · [配对与排障说明](work/package/使用说明.txt)
 
 ## 当前进度
 
