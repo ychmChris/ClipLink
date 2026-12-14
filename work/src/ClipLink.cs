@@ -127,11 +127,14 @@ namespace ClipLink {
             var result = new Identity();
             // Schannel on Windows needs a persisted private-key container.
             result.Certificate = new X509Certificate2(pfx,(string)null,X509KeyStorageFlags.UserKeySet);
-            byte[] algorithm = {0x30,0x0d,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01,0x05,0x00};
-            using(var hash=SHA256.Create())
-                result.Pin = "sha256//"+Convert.ToBase64String(hash.ComputeHash(Der(0x30,algorithm,Der(3,new byte[]{0},result.Certificate.GetPublicKey()))));
+            result.Pin=PublicPin(result.Certificate);
             result.Token = Convert.ToBase64String(secret);
             return result;
+        }
+        public static string PublicPin(X509Certificate certificate) {
+            byte[] algorithm = {0x30,0x0d,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01,0x05,0x00};
+            using(var hash=SHA256.Create())
+                return "sha256//"+Convert.ToBase64String(hash.ComputeHash(Der(0x30,algorithm,Der(3,new byte[]{0},certificate.GetPublicKey()))));
         }
         public void Dispose(){ Certificate.Dispose(); }
     }
@@ -178,6 +181,68 @@ namespace ClipLink {
         }
     }
 
+    public class Pair {
+        static Pair() { ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12; }
+        public string host,pin,token;
+        public int port;
+        public static Pair Read(string path) {
+            if(new FileInfo(path).Length>16384) throw new InvalidDataException("文件过大");
+            var p=Wire.Json().Deserialize<Pair>(File.ReadAllText(path));
+            IPAddress address;
+            if(p==null || !IPAddress.TryParse(p.host,out address) || address.AddressFamily!=AddressFamily.InterNetwork ||
+                address.ToString()!=p.host || p.port!=Wire.Port || p.pin==null || !p.pin.StartsWith("sha256//") ||
+                Convert.FromBase64String(p.pin.Substring(8)).Length!=32 || p.token==null ||
+                Convert.FromBase64String(p.token).Length!=32) throw new InvalidDataException("请选择另一台电脑导出的配对文件。");
+            return p;
+        }
+        public SyncReply Exchange(Query q) {
+            var request=(HttpWebRequest)WebRequest.Create("https://"+host+":"+port+"/sync");
+            request.Method="POST"; request.Proxy=null; request.AllowAutoRedirect=false;
+            request.Timeout=5000; request.ReadWriteTimeout=5000; request.KeepAlive=false;
+            request.ServicePoint.Expect100Continue=false;
+            request.ServerCertificateValidationCallback=(sender,cert,chain,errors)=>cert!=null && Identity.PublicPin(cert)==pin;
+            q.token=token;
+            var body=Encoding.UTF8.GetBytes(Wire.Json().Serialize(q));
+            request.ContentLength=body.Length;
+            using(var output=request.GetRequestStream()) output.Write(body,0,body.Length);
+            using(var response=request.GetResponse())
+            using(var reader=new StreamReader(response.GetResponseStream(),Encoding.UTF8)) {
+                if(response.ContentLength<0 || response.ContentLength>Wire.Limit*7) throw new InvalidDataException();
+                var reply=Wire.Json().Deserialize<SyncReply>(reader.ReadToEnd());
+                if(reply==null || String.IsNullOrEmpty(reply.rev) || (reply.text!=null &&
+                    (reply.text.Contains("\0") || Encoding.UTF8.GetByteCount(reply.text)>Wire.Limit))) throw new InvalidDataException();
+                return reply;
+            }
+        }
+    }
+    public class Guest {
+        readonly Func<uint> version;
+        readonly Func<string> read;
+        readonly Action<string> write;
+        uint sequence;
+        Query pending=new Query();
+        public Guest(Func<uint> version,Func<string> read,Action<string> write) {
+            this.version=version; this.read=read; this.write=write;
+        }
+        public Query Prepare() {
+            uint now=version();
+            if(pending.seen!=null && sequence!=now) {
+                string value=read();
+                if(now!=version()) throw new IOException();
+                pending=new Query{seen=pending.seen};
+                if(value!=null && Encoding.UTF8.GetByteCount(value)<=Wire.Limit) {
+                    pending.id=Guid.NewGuid().ToString("N"); pending.text=value;
+                }
+            }
+            sequence=now; return pending;
+        }
+        public void Accept(SyncReply reply) {
+            if(reply.text!=null && version()==sequence) {
+                write(reply.text); sequence=version();
+            }
+            pending=new Query{seen=reply.rev};
+        }
+    }
     public class SyncState {
         readonly Func<uint> version;
         readonly Func<string> read;
@@ -312,7 +377,43 @@ namespace ClipLink {
         readonly Label description=new Label();
         Identity identity;
         TcpListener listener;
-        readonly SyncState state;
+        SyncState state;
+        Pair joined;
+        string joinMessage;
+        static string ReadText() {
+            var data=Clipboard.GetDataObject();
+            return data==null?null:data.GetData(DataFormats.UnicodeText,true) as string;
+        }
+        static void WriteText(string value) {
+            if(value.Length==0) Clipboard.Clear(); else Clipboard.SetText(value,TextDataFormat.UnicodeText);
+        }
+        async void Join(Pair peer) {
+            joined=peer;
+            if(listener!=null) listener.Stop();
+            listener=null; state=null; listenError=null; contact=DateTime.MinValue;
+            addresses.Enabled=false; primary.Enabled=false;
+            joinMessage="正在连接 "+peer.host; RefreshStatus();
+            var guest=new Guest(GetClipboardSequenceNumber,ReadText,WriteText);
+            while(joined==peer) {
+                int wait=750;
+                try {
+                    Query q=guest.Prepare();
+                    var reply=await System.Threading.Tasks.Task.Run(()=>peer.Exchange(q));
+                    if(joined!=peer) return;
+                    guest.Accept(reply);
+                    network=reply.network??peer.host; contact=DateTime.Now; joinMessage=null;
+                } catch(Exception err) {
+                    if(joined!=peer) return;
+                    var web=err as WebException;
+                    bool auth=web!=null && (web.Status==WebExceptionStatus.TrustFailure || web.Response!=null);
+                    if(web!=null && web.Response!=null) web.Response.Close();
+                    joinMessage=auth?"配对验证失败，请重新导入文件。":"请检查对方是否在线，正在重试。";
+                    contact=DateTime.MinValue; wait=2000;
+                }
+                RefreshStatus();
+                await System.Threading.Tasks.Task.Delay(wait);
+            }
+        }
         DateTime contact;
         readonly ConnectionNetwork connectionNetwork=new ConnectionNetwork();
         string network;
@@ -345,6 +446,10 @@ namespace ClipLink {
         }
         void RefreshStatus() {
             bool live=(DateTime.Now-contact).TotalSeconds<6;
+            if(joined!=null && !live) {
+                status.Text="正在连接"; status.ForeColor=Color.White;
+                description.Text=joinMessage??"正在等待对方响应。"; return;
+            }
             if(listenError!=null) {
                 status.Text="等待启动"; status.ForeColor=Color.FromArgb(252,216,165);
                 description.Text=listenError; return;
@@ -352,7 +457,7 @@ namespace ClipLink {
             status.Text=live?"已连接":contact==DateTime.MinValue?"等待连接":"等待重连";
             status.ForeColor=live?Color.FromArgb(158,239,208):Color.White;
             description.Text=live?network:
-                contact==DateTime.MinValue?"在 Mac 上打开配对文件以开始同步。":"请保持两台设备在线，连接将自动恢复。";
+                contact==DateTime.MinValue?"导出配对文件，或导入另一台电脑的文件。":"请保持两台设备在线，连接将自动恢复。";
         }
         public Window() {
             AutoScaleDimensions=new SizeF(96,96); AutoScaleMode=AutoScaleMode.Dpi;
@@ -385,7 +490,9 @@ namespace ClipLink {
             description.ForeColor=Color.FromArgb(208,220,231); hero.Controls.Add(description);
             RefreshStatus();
             Caption(this,"设备配对",new Rectangle(32,269,220,36),16,Ink,true);
-            Caption(this,"选择 Mac 可以访问的 Windows 地址。",new Rectangle(33,306,536,24),10,Muted);
+            var hint=Caption(this,"创建配对时，选择另一台电脑可以访问的地址。",new Rectangle(33,306,570,24),10,Muted);
+            var import=new ActionButton{Text="导入配对文件",Bounds=new Rectangle(408,263,232,40)};
+            Controls.Add(import);
             addresses.SetBounds(32,342,342,44);
             addresses.AccessibleName="Windows 配对地址"; addresses.Font=new Font("Consolas",13);
             addresses.Items.AddRange(Addresses().ToArray()); if(addresses.Items.Count>0) addresses.SelectedIndex=0;
@@ -399,15 +506,24 @@ namespace ClipLink {
                 using(var d=new SaveFileDialog {FileName="ClipLink-pair.json",Filter="配对文件 (*.json)|*.json"})
                     if(d.ShowDialog()==DialogResult.OK) try {
                         File.WriteAllText(d.FileName,Wire.Json().Serialize(new {host=addresses.Text,port=Wire.Port,pin=identity.Pin,token=identity.Token}),new UTF8Encoding(false));
-                        note.Text="配对文件已导出，请在 Mac 上打开。";
+                        note.Text="配对文件已导出，请在另一台电脑上打开。";
                     } catch(Exception err) { MessageBox.Show(err.Message); }
             };
-            state=new SyncState(GetClipboardSequenceNumber,()=>{
-                var data=Clipboard.GetDataObject();
-                return data==null?null:data.GetData(DataFormats.UnicodeText,true) as string;
-            },value=>{
-                if(value.Length==0) Clipboard.Clear(); else Clipboard.SetText(value,TextDataFormat.UnicodeText);
-            });
+            import.Click+=(s,e)=>{
+                using(var file=new OpenFileDialog{Filter="配对文件 (*.json)|*.json"}) {
+                    if(file.ShowDialog()!=DialogResult.OK) return;
+                    try {
+                        var pair=Pair.Read(file.FileName);
+                        if(pair.pin==identity.Pin || Addresses().Contains(pair.host) || IPAddress.IsLoopback(IPAddress.Parse(pair.host)))
+                            throw new InvalidDataException("请选择另一台电脑导出的配对文件。");
+                        if((DateTime.Now-contact).TotalSeconds<6 && MessageBox.Show("断开当前配对并切换设备？","ClipLink",MessageBoxButtons.YesNo)!=DialogResult.Yes) return;
+                        hint.Text="对方地址："+pair.host;
+                        note.Text="已切换为加入模式。重新打开程序可创建配对。";
+                        import.Text="更换配对文件"; Join(pair);
+                    } catch(Exception err){MessageBox.Show(err.Message,"无法导入配对文件");}
+                }
+            };
+            state=new SyncState(GetClipboardSequenceNumber,ReadText,WriteText);
             Shown+=(s,e)=> {
                 try {identity=Identity.Load(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ClipLink"));}
                 catch(Exception err){MessageBox.Show(err.Message,"无法加载设备身份"); Close(); return;}
@@ -416,7 +532,7 @@ namespace ClipLink {
             var timer=new System.Windows.Forms.Timer{Interval=180};
             timer.Tick+=(s,e)=>{RefreshStatus(); if(WindowState!=FormWindowState.Minimized) AnimateScene();};
             timer.Start(); FormClosed+=(s,e)=>{
-                timer.Dispose(); scene.Image=null; foreach(var frame in frames) frame.Dispose();
+                joined=null; timer.Dispose(); scene.Image=null; foreach(var frame in frames) frame.Dispose();
                 if(listener!=null) listener.Stop();
             };
         }

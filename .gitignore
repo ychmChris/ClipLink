@@ -1,4 +1,7 @@
 /outputs/
+/work/package/Mac/peer-arm64
+/work/package/Mac/peer-amd64
+/work/test-identity/
 *.exe
 *.pfx
 *.pem

@@ -2,7 +2,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 output = Path("outputs")
-with ZipFile(output / "ClipLink-1.4.1-Pixel.zip") as original:
+with ZipFile(output / "ClipLink-1.5.zip") as original:
     worker = original.read("ClipLink/Mac/ClipLink.app/Contents/Resources/ClipLink.js")
 launcher = '''#!/bin/sh
 cd "$(dirname "$0")" || exit 1
